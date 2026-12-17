@@ -48,7 +48,7 @@ def cosmic_file(tmp_path):
 
 
 def test_hotspot_threshold_filtering(mod, cosmic_file):
-    cosmic, _, _ = mod._load_and_filter_cosmic(cosmic_file)
+    cosmic, _, _, _ = mod._load_and_filter_cosmic(cosmic_file)
 
     # Only TP53/R175H has >= HOTSPOT_MIN_AFFECTED_CASES (3) confirmed-somatic samples
     assert list(cosmic["gene"]) == ["TP53"], (
@@ -70,7 +70,7 @@ def test_hotspot_threshold_filtering(mod, cosmic_file):
 
 
 def test_gene_to_transcript_mapping(mod, cosmic_file):
-    _, gene_to_transcript, _ = mod._load_and_filter_cosmic(cosmic_file)
+    _, gene_to_transcript, _, _ = mod._load_and_filter_cosmic(cosmic_file)
 
     assert gene_to_transcript["TP53"] == "ENST00000269305.9", (
         "gene_to_transcript should map each gene to its COSMIC TRANSCRIPT_ACCESSION"
@@ -82,7 +82,7 @@ def test_gene_to_transcript_mapping(mod, cosmic_file):
 
 
 def test_total_missense_patients_ignores_hotspot_threshold(mod, cosmic_file):
-    _, _, gene_to_total = mod._load_and_filter_cosmic(cosmic_file)
+    _, _, gene_to_total, _ = mod._load_and_filter_cosmic(cosmic_file)
 
     # TP53: R175H (S1,S2,S3) + R273H (S4,S5) = 5 distinct patients with a
     # qualifying missense mutation, even though R273H itself didn't meet the
@@ -107,7 +107,7 @@ def test_no_rows_survive_filtering_returns_empty_not_error(mod, tmp_path):
     ]
     cosmic_file = _make_cosmic_file(tmp_path, rows)
 
-    cosmic, gene_to_transcript, gene_to_total = mod._load_and_filter_cosmic(cosmic_file)
+    cosmic, gene_to_transcript, gene_to_total, _ = mod._load_and_filter_cosmic(cosmic_file)
 
     assert cosmic.empty, (
         f"if every row is filtered out (non-somatic status, stop-codon changes), the "

@@ -230,8 +230,14 @@ def position_map_with_ambiguity(isoform_seq: str, canonical_seq: str) -> tuple[d
     return first, ambiguous
 
 
-def number_protein(canonical: str, isoforms: dict[str, str], mutations: list[str]) -> ProteinNumbering:
-    """Work out where each COSMIC mutation label sits on the canonical sequence."""
+def number_protein(canonical: str, isoforms: dict[str, str], mutations: list[str],
+                   isoform: str | None = None) -> ProteinNumbering:
+    """Work out where each COSMIC mutation label sits on the canonical sequence.
+
+    *isoform*, if given, is the numbering isoform to use instead of choosing one
+    from *mutations* (and the fit check is skipped) -- for placing more
+    mutations of a protein on the numbering already chosen from its hotspots.
+    """
     result = ProteinNumbering()
     canonical_seq = isoforms.get(canonical)
     if not canonical_seq:
@@ -239,8 +245,11 @@ def number_protein(canonical: str, isoforms: dict[str, str], mutations: list[str
         result.labels = {m: m for m in mutations}
         return result
 
-    chosen = choose_numbering_isoform(canonical, isoforms, mutations)
-    if numbering_fit(isoforms[chosen], mutations) < MIN_NUMBERING_FIT:
+    if isoform is not None:
+        chosen = isoform if isoform in isoforms else canonical
+    else:
+        chosen = choose_numbering_isoform(canonical, isoforms, mutations)
+    if isoform is None and numbering_fit(isoforms[chosen], mutations) < MIN_NUMBERING_FIT:
         # Even the best isoform leaves COSMIC's residues unexplained, so COSMIC numbered on
         # a transcript UniProt doesn't hold. A residue can still match by chance at a wrong
         # position, and the residue check can't tell -- keep every label, flag every one

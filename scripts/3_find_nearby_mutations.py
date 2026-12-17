@@ -19,6 +19,19 @@ so a nearby pair (A, B) produces one row anchored on A and one anchored on B,
 with the same within-5 / more-than-5 sequence-position split as above.
 Writes Output/mutation_cluster_db.tsv and Output/mutation_cluster_long.tsv.
 
+In both modes each protein also gets a per-residue hotspot permutation
+test (hotspot_significance.py): every missense mutation's patient count
+(Step 1's missense_position_counts) is shuffled across the structure 9,999
+times, giving each residue a p-value for having more patients within 10 A than
+chance, BH-adjusted across the protein. The PTM site's values go in
+ptm_hotspot_pvalue / ptm_hotspot_fdr (both files); each nearby mutation's own
+in mutation_hotspot_pvalue / mutation_hotspot_fdr (long file). In
+mutation-clustering mode the anchor mutation's residue goes in
+anchor_hotspot_pvalue / anchor_hotspot_fdr (both files) and each nearby
+mutation's in mutation_hotspot_pvalue / mutation_hotspot_fdr (long file). Blank when the
+test couldn't run (fewer than 2 mutation hits, or a Step-1 file from before
+this column existed).
+
 Positions the structure has no residue for, or that could only be reached via
 a residue/PTM mismatch, are logged (not silently dropped) to
 Output/logs/ptm_skipped.tsv or mutation_cluster_skipped.tsv.
@@ -31,9 +44,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hotspot_significance import PermutationSource, score_structure  # noqa: E402
 from pipeline_utils import (  # noqa: E402
     AA3TO1,
     DEFAULT_MUTATION_SOURCE,
@@ -332,6 +347,67 @@ def parse_mutation_patient_counts(uniprot):
     return counts
 
 
+def parse_missense_position_counts(uniprot):
+    """Patients per canonical position over every missense mutation of this
+    protein (Step 1's missense_position_counts, '249:5; ...'), or None if the
+    Step-1 file predates that column."""
+    for row in get_ptm_rows():
+        if row.get("uniprot_id") != uniprot:
+            continue
+        if "missense_position_counts" not in row:
+            return None
+        counts: dict[int, int] = {}
+        for entry in (row.get("missense_position_counts", "") or "").split(";"):
+            pos, sep, n = entry.strip().partition(":")
+            if sep and pos.isdigit() and n.isdigit():
+                counts[int(pos)] = counts.get(int(pos), 0) + int(n)
+        return counts
+    return None
+
+
+def hotspot_significance(ca_coords, pos_to_aa, weights):
+    """Per-residue hotspot permutation test on one structure: position ->
+    (p-value, FDR). Empty when *weights* is None or the test can't run.
+
+    Each call draws its own shuffles (fixed seed, so reruns match) rather than
+    sharing a cache across proteins, which would hold n x 9,999 indices for
+    every protein length at once."""
+    if weights is None or not ca_coords:
+        return {}
+    positions = sorted(ca_coords)
+    coords = np.array([ca_coords[p] for p in positions], dtype=np.float64)
+    ca_df = pd.DataFrame({
+        "position": positions,
+        "residue": [pos_to_aa.get(p, "?") for p in positions],
+        "x": coords[:, 0], "y": coords[:, 1], "z": coords[:, 2],
+    })
+    result = score_structure(ca_df, weights, permutations=PermutationSource())
+    if result.skipped:
+        return {}
+    table = result.table
+    return {int(p): (float(pv), float(f))
+            for p, pv, f in zip(table["position"], table["hotspot_pvalue"], table["fdr"])}
+
+
+def format_significance(value):
+    """A p-value/FDR for the output files: 4 significant digits, blank if missing."""
+    return "" if value is None or np.isnan(value) else f"{value:.4g}"
+
+
+def significance_values(significance, pos):
+    """[p-value, FDR] for *pos* from a hotspot_significance() result, formatted
+    for the output files (blank when the residue has no value)."""
+    p_val, fdr = significance.get(pos, (None, None))
+    return [format_significance(p_val), format_significance(fdr)]
+
+
+def warn_missing_missense_counts():
+    """Print a note when the Step-1 file predates missense_position_counts."""
+    if get_ptm_rows() and "missense_position_counts" not in get_ptm_rows()[0]:
+        print("Note: this Step-1 file has no missense_position_counts column, so the hotspot "
+              "p-value/FDR columns will be blank. Re-run Step 1 to fill them.")
+
+
 def parse_total_cosmic_missense_patients(uniprot):
     """Return the total number of distinct COSMIC patients with any missense
     mutation in this protein's gene, regardless of the hotspot recurrence
@@ -575,6 +651,7 @@ def main():
             "mutation", "mutation_position", "sequence_distance",
             "distance_angstrom", "pair_pae", "patient_count", "mutation_plddt",
             "cosmic_anchor_mutation", "cosmic_mutation",
+            "anchor_hotspot_pvalue", "anchor_hotspot_fdr", "mutation_hotspot_pvalue", "mutation_hotspot_fdr",
         ])
 
         try:
@@ -600,8 +677,12 @@ def main():
                     "distant_muts_total_patient_count",
                     "morethan5_linear_distance",
                     "cosmic_anchor_mutation",
+                    "anchor_hotspot_pvalue",
+                    "anchor_hotspot_fdr",
                 ])
                 skip_writer.writerow(["UniProt", "gene", "skip_reason", "detail"])
+
+                warn_missing_missense_counts()
 
                 # Log proteins in input with no downloaded directory
                 for uniprot in sorted(all_cluster_uniprots - dirs_present):
@@ -656,6 +737,12 @@ def main():
                     patient_counts = parse_mutation_patient_counts(uniprot)
                     pae_matrix = load_pae_matrix(uniprot_dir)
                     clusters = find_mutation_clusters(chain, mutation_entries, pae_matrix=pae_matrix, cutoff=DISTANCE_CUTOFF, max_pae=MAX_PAE)
+                    significance = hotspot_significance(
+                        get_ca_coord_map(chain), pos_to_aa, parse_missense_position_counts(uniprot),
+                    ) if clusters else {}
+
+                    def sig_values(pos, significance=significance):
+                        return significance_values(significance, pos)
 
                     for (anchor_mut, anchor_pos), nearby in sorted(clusters.items(), key=lambda x: (x[0][1], x[0][0])):
                         anchor_plddt_val = plddt_map.get(anchor_pos)
@@ -677,6 +764,7 @@ def main():
                             total_patient_count(beyond_5, patient_counts),
                             linear_distances(beyond_5, anchor_pos),
                             cosmic_label(anchor_mut, cosmic_labels),
+                            *sig_values(anchor_pos),
                         ])
 
                         for hit in sorted(nearby, key=lambda h: (h["mutation_pos"], h["mutation"])):
@@ -696,6 +784,8 @@ def main():
                                 f"{mut_plddt_val:.1f}" if mut_plddt_val is not None else "",
                                 cosmic_label(anchor_mut, cosmic_labels),
                                 cosmic_label(hit["mutation"], cosmic_labels),
+                                *sig_values(anchor_pos),
+                                *sig_values(hit["mutation_pos"]),
                             ])
         finally:
             long_handle.close()
@@ -719,6 +809,7 @@ def main():
             "ptm_aiupred_general", "ptm_aiupred_binding", "ptm_is_disordered", "ptm_is_binding",
             "mut_aiupred_general", "mut_aiupred_binding", "mut_is_disordered", "mut_is_binding",
             "ptm_domain", "mutation_domain", "cosmic_mutation",
+            "ptm_hotspot_pvalue", "ptm_hotspot_fdr", "mutation_hotspot_pvalue", "mutation_hotspot_fdr",
         ]
 
         long_handle = LONG_OUTPUT_PATH.open("w", encoding="utf-16", newline="")
@@ -750,10 +841,13 @@ def main():
                     "confirmed_disrupting_mutations",
                     "ptm_diseases",
                     "total_cosmic_missense_patients",
+                    "ptm_hotspot_pvalue",
+                    "ptm_hotspot_fdr",
                     *(PSP_WIDE_COLUMNS if is_psp else []),
                 ])
                 skip_writer.writerow(SKIP_HEADER)
 
+                warn_missing_missense_counts()
                 # Proteins in PTM TSV with no downloaded directory at all (NO_ENTRY from AFDB)
                 for uniprot in sorted(all_ptm_uniprots - dirs_present):
                     if args.uniprot and uniprot != args.uniprot:
@@ -826,6 +920,12 @@ def main():
                     total_missense_patients = parse_total_cosmic_missense_patients(uniprot)
 
                     pae_matrix = load_pae_matrix(uniprot_dir)
+                    significance = hotspot_significance(
+                        ca_coords, pos_to_aa, parse_missense_position_counts(uniprot),
+                    )
+
+                    def sig_values(pos, significance=significance):
+                        return significance_values(significance, pos)
 
                     for ptm_site, ptm_position, ptm_type in ptm_entries:
                         if ptm_position not in pos_to_aa:
@@ -881,6 +981,7 @@ def main():
                             format_mutations(confirmed),
                             ptm_diseases_str,
                             total_missense_patients,
+                            *sig_values(ptm_position),
                             *psp_values,
                         ])
 
@@ -928,6 +1029,8 @@ def main():
                                     "",  # ptm_domain (filled by step 4)
                                     "",  # mutation_domain (filled by step 4)
                                     cosmic_label(hit["mutation"], cosmic_labels),
+                                    *sig_values(ptm_position),
+                                    *sig_values(hit["mutation_pos"]),
                                 ])
 
             print(f"Wrote nearby mutation data to {OUTPUT_PATH}")

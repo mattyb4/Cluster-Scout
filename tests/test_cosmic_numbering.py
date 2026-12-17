@@ -194,3 +194,43 @@ class TestApplyCanonicalNumbering:
             "every moved mutation must record COSMIC's original label"
         )
         assert out["unmapped_mutations"] == exon
+
+    def test_missense_position_counts_use_the_hotspots_isoform(self, mod):
+        # The hotspots pick isoform -2; the extra singleton must be placed the same way
+        hot = [label(ISOFORM, 20), label(ISOFORM, 30), label(ISOFORM, 35)]
+        single = label(ISOFORM, 26, "V")  # isoform 26 = canonical 20
+        exon = label(ISOFORM, 13)         # inside the extra exon: no canonical position
+        table = pd.DataFrame({
+            "uniprot_id": ["P12345"],
+            "mutations_on_protein": ["; ".join(f"{m} (3)" for m in hot)],
+            "missense_on_protein": ["; ".join(f"{m} (3)" for m in hot) + f"; {single} (1); {exon} (2)"],
+        })
+        out = mod.apply_canonical_numbering(table).iloc[0]
+        assert "missense_on_protein" not in out.index
+        # canonical 14 (iso 20), 24 (iso 30), 29 (iso 35) and 20 (iso 26, the singleton)
+        assert out["missense_position_counts"] == "14:3; 20:1; 24:3; 29:3", (
+            "every missense mutation goes on the hotspots' numbering; the exon-only one is dropped"
+        )
+
+    def test_missense_counts_sum_per_position(self, mod):
+        a, b = label(CANONICAL, 5, "A"), label(CANONICAL, 5, "W")
+        table = pd.DataFrame({
+            "uniprot_id": ["P12345"],
+            "mutations_on_protein": [f"{a} (4)"],
+            "missense_on_protein": [f"{a} (4); {b} (2)"],
+        })
+        assert mod.apply_canonical_numbering(table).iloc[0]["missense_position_counts"] == "5:6"
+
+    def test_without_missense_column_nothing_added(self, mod):
+        table = pd.DataFrame({"uniprot_id": ["P12345"], "mutations_on_protein": [f"{label(CANONICAL, 5)} (4)"]})
+        assert "missense_position_counts" not in mod.apply_canonical_numbering(table).columns
+
+
+def test_number_protein_with_fixed_isoform():
+    single = label(ISOFORM, 26, "V")  # isoform 26 = canonical 20
+    on_canonical = cn.number_protein("P12345", ISOFORMS, [single], isoform="P12345")
+    assert on_canonical.labels[single] == single and on_canonical.unmapped == [single], (
+        "forced onto canonical numbering, the reference residue doesn't match, so it's unmapped"
+    )
+    on_isoform = cn.number_protein("P12345", ISOFORMS, [single], isoform="P12345-2")
+    assert on_isoform.labels[single] == f"{CANONICAL[19]}20V"

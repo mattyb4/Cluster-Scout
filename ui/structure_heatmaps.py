@@ -210,6 +210,8 @@ class StructureHeatmapsMixin:
             self._heatmap_log_scale_var = ctk.BooleanVar(value=False)
             self._heatmap_dim_confidence_var = ctk.BooleanVar(value=False)
             self._heatmap_plddt_var = ctk.BooleanVar(value=False)
+            self._heatmap_significance_var = ctk.BooleanVar(value=False)
+            self._heatmap_significance_metric_var = ctk.StringVar(value="fdr")
             self._heatmap_mark_ptm_var = ctk.BooleanVar(value=False)
             self._heatmap_mark_mutations_var = ctk.BooleanVar(value=False)
             self._heatmap_mutation_low_var = ctk.StringVar(value=MUTATION_DEFAULT_LOW_COLOR)
@@ -278,7 +280,9 @@ class StructureHeatmapsMixin:
             "-- e.g. a seeded AlphaFold Server prediction from the CIF "
             "Variance tool's \"Generate AlphaFold Seeds JSON\" option -- for "
             "a single protein, with nothing downloaded or added to the "
-            "shared structure cache.",
+            "shared structure cache. You can select several CIF files of the "
+            "same protein (e.g. different seeds): the first is used for every "
+            "heatmap, and the hotspot significance test combines all of them.",
         )
         ctk.CTkSegmentedButton(
             f, values=["Database", "Upload CIF file"],
@@ -336,7 +340,7 @@ class StructureHeatmapsMixin:
         self._heatmap_custom_cif_frame.grid_columnconfigure(0, weight=1)
         cf = self._heatmap_custom_cif_frame
 
-        self._hm_field_label(0, "CIF file", parent=cf)
+        self._hm_field_label(0, "CIF file(s)", parent=cf)
         cif_row = ctk.CTkFrame(cf, fg_color="transparent")
         cif_row.grid(row=1, column=0, sticky="ew")
         cif_row.grid_columnconfigure(0, weight=1)
@@ -475,10 +479,48 @@ class StructureHeatmapsMixin:
             "resets all three back to AlphaFold's own color scheme.",
             pady=(2, 8),
         )
+        _checkbox_row(
+            16, "Hotspot significance heatmap (permutation test)", self._heatmap_significance_var,
+            "Colors each residue by how unusually many mutations sit around it in 3D. "
+            "Residues where mutations cluster within 10 Å more than chance would "
+            "explain are shaded red (darker = stronger evidence); the rest stay white. "
+            "Also saves hotspot_significance.tsv listing every residue's p-value and "
+            "FDR. If you upload several CIF files of the same protein, the results "
+            "are combined into one map. Takes a few seconds per protein. "
+            "Single-fragment proteins only.",
+            command=self._on_heatmap_significance_toggle,
+            # CustomTkinter's bundled Roboto clips the ring of the Å on Windows; Segoe UI doesn't
+            font=ctk.CTkFont(family="Segoe UI", size=13) if sys.platform == "win32" else None,
+        )
+        metric_frame = ctk.CTkFrame(f, fg_color="transparent")
+        metric_frame.grid(row=17, column=0, sticky="w", padx=(24, 0), pady=(2, 8))
+        self._heatmap_significance_metric_radios = []
+        for i, (label, value, help_text) in enumerate((
+            ("Color by FDR", "fdr",
+             "Recommended. FDR corrects for testing every residue of the protein, so "
+             "only about 1 in 20 red residues is expected to be a false alarm. The "
+             "catch: on long or lightly mutated proteins it can leave everything "
+             "white even when one region stands out."),
+            ("Color by p-value", "pvalue",
+             "Shows weaker clusters that FDR hides, so it's good for spotting regions "
+             "worth a closer look. The catch: it isn't corrected for testing every "
+             "residue, so on a 500-residue protein about 25 residues are expected to "
+             "turn red by chance alone. Treat red here as a lead, not a result."),
+        )):
+            row_frame = ctk.CTkFrame(metric_frame, fg_color="transparent")
+            row_frame.grid(row=i, column=0, sticky="w", pady=(0 if i == 0 else 2, 0))
+            radio = ctk.CTkRadioButton(
+                row_frame, text=label, value=value, variable=self._heatmap_significance_metric_var,
+                radiobutton_width=16, radiobutton_height=16,
+            )
+            radio.pack(side="left")
+            help_icon(row_frame, help_text).pack(side="left", padx=(4, 0))
+            self._heatmap_significance_metric_radios.append(radio)
+        self._on_heatmap_significance_toggle()  # sync initial enabled/disabled state
 
         # Independent markers, layered on top of the heatmaps rather than recoloring
         _marker_row(
-            16, "Mark PTM sites", self._heatmap_mark_ptm_var,
+            18, "Mark PTM sites", self._heatmap_mark_ptm_var,
             "Marks each known PTM site (from the pipeline's Step-1 data for the "
             "PTM source above) with a small sphere at its CA coordinate, layered on "
             "top of whichever heatmap(s) above are selected (or a plain "
@@ -488,7 +530,7 @@ class StructureHeatmapsMixin:
             self._heatmap_ptm_marker_color_var, PTM_MARKER_DEFAULT_COLOR,
         )
         _marker_row(
-            17, "Show mutation markers", self._heatmap_mark_mutations_var,
+            19, "Show mutation markers", self._heatmap_mark_mutations_var,
             "Shows each mutation position's (from the mutation source above) side chain as a colored "
             "stick, layered on top of whichever heatmap(s) above are "
             "selected (or a plain cartoon if neither is). Like Mark PTM "
@@ -500,15 +542,15 @@ class StructureHeatmapsMixin:
 
         # Output folder
         self._hm_field_label(
-            18, "Output folder",
+            20, "Output folder",
             "Where each protein's {gene}_{UniProt}/ folder (coordinate tables, "
             "ChimeraX scripts) is written. Defaults to Output/3D Modeling.",
         )
         ctk.CTkEntry(
             f, textvariable=self._heatmap_output_dir_var, state="readonly",
-        ).grid(row=19, column=0, sticky="ew")
+        ).grid(row=21, column=0, sticky="ew")
         buttons = ctk.CTkFrame(f, fg_color="transparent")
-        buttons.grid(row=20, column=0, sticky="w", pady=(6, 0))
+        buttons.grid(row=22, column=0, sticky="w", pady=(6, 0))
         ctk.CTkButton(
             buttons, text="Browse", width=70, height=26, font=ctk.CTkFont(size=12),
             command=self._browse_heatmap_output_dir,
@@ -579,16 +621,21 @@ class StructureHeatmapsMixin:
         data/cif_comparison/ folder) can live anywhere, so a folder-name
         guess here would usually just be wrong rather than merely unhelpful.
         """
-        path = filedialog.askopenfilename(
-            title="Select CIF structure file",
+        paths = filedialog.askopenfilenames(
+            title="Select CIF structure file(s) -- several seeds of one protein are allowed",
             filetypes=[("CIF files", "*.cif"), ("All files", "*.*")],
         )
-        if not path:
+        if not paths:
             return
-        self._heatmap_custom_cif_var.set(path)
-        uid = extract_uniprot_from_cif(Path(path))
+        self._heatmap_custom_cif_var.set("; ".join(paths))
+        uid = extract_uniprot_from_cif(Path(paths[0]))
         if uid:
             self._heatmap_custom_cif_uniprot_var.set(uid)
+
+    def _heatmap_custom_cif_paths(self) -> list[Path]:
+        """The uploaded CIF file(s), in the order selected (the field holds them
+        separated by semicolons)."""
+        return [Path(p.strip()) for p in self._heatmap_custom_cif_var.get().split(";") if p.strip()]
 
     def _on_heatmap_mutation_toggle(self) -> None:
         """Keep the log-scale and dim-confidence checkboxes in sync with the
@@ -598,6 +645,12 @@ class StructureHeatmapsMixin:
         state = "normal" if self._heatmap_mutation_var.get() or self._heatmap_residue_var.get() else "disabled"
         self._heatmap_log_scale_checkbox.configure(state=state)
         self._heatmap_dim_confidence_checkbox.configure(state=state)
+
+    def _on_heatmap_significance_toggle(self) -> None:
+        """Gray out the FDR / p-value choice when the significance heatmap is off."""
+        state = "normal" if self._heatmap_significance_var.get() else "disabled"
+        for radio in self._heatmap_significance_metric_radios:
+            radio.configure(state=state)
 
     # ── Protein list ─────────────────────────────────────────────────────────
 
@@ -788,9 +841,22 @@ class StructureHeatmapsMixin:
                 return False
 
         if self._heatmap_source_var.get() == "Upload CIF file":
-            if not self._heatmap_custom_cif_var.get().strip():
+            cif_paths = self._heatmap_custom_cif_paths()
+            if not cif_paths:
                 messagebox.showwarning("Missing input", "Select a CIF file to upload.")
                 return False
+            missing = [str(p) for p in cif_paths if not p.is_file()]
+            if missing:
+                messagebox.showwarning("Missing input", "CIF file not found:\n\n" + "\n".join(missing))
+                return False
+            if len(cif_paths) > 1 and not self._heatmap_significance_var.get():
+                if not messagebox.askokcancel(
+                    "Several CIF files",
+                    f"{len(cif_paths)} CIF files are selected, but only the hotspot significance "
+                    f"heatmap uses more than one. Every other heatmap uses only the first file "
+                    f"({cif_paths[0].name}).\n\nExport anyway?",
+                ):
+                    return False
             if not self._heatmap_custom_cif_uniprot_var.get().strip():
                 messagebox.showwarning(
                     "Missing input",
@@ -832,6 +898,8 @@ class StructureHeatmapsMixin:
             mutation_heatmap=self._heatmap_mutation_var.get(),
             residue_heatmap=self._heatmap_residue_var.get(),
             plddt_heatmap=self._heatmap_plddt_var.get(),
+            significance_heatmap=self._heatmap_significance_var.get(),
+            significance_metric=self._heatmap_significance_metric_var.get(),
             mark_ptm_sites=self._heatmap_mark_ptm_var.get(),
             mark_mutations=self._heatmap_mark_mutations_var.get(),
             log_scale=self._heatmap_log_scale_var.get(),
@@ -922,7 +990,8 @@ class StructureHeatmapsMixin:
         docstring for why this bypasses the AlphaFold DB download/cache
         entirely.
         """
-        cif_path = Path(self._heatmap_custom_cif_var.get().strip())
+        cif_paths = self._heatmap_custom_cif_paths()
+        cif_path = cif_paths[0]
         uniprot = self._heatmap_custom_cif_uniprot_var.get().strip()
         output_dir = Path(self._heatmap_output_dir_var.get())
         kwargs = self._heatmap_kwargs()
@@ -931,7 +1000,7 @@ class StructureHeatmapsMixin:
         self._q("show_log")
         self._q("status", 0, "▶  Exporting…", _BLUE)
         self._q("show_progress", 0)
-        self._q("log", f"Exporting Structure Heatmaps for custom CIF: {cif_path}")
+        self._q("log", "Exporting Structure Heatmaps for custom CIF: " + "; ".join(str(p) for p in cif_paths))
         self._q("log", "")
 
         t0 = time.time()
@@ -939,6 +1008,7 @@ class StructureHeatmapsMixin:
             from export_ca_coordinates import run_export
             result = run_export(
                 uniprot=uniprot, custom_cif_path=cif_path, output_dir=output_dir,
+                extra_seed_cif_paths=cif_paths[1:],
                 log_cb=lambda line: self._q("log", line), **kwargs,
             )
         except ImportError as exc:

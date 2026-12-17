@@ -546,6 +546,12 @@ class ResultsTabMixin:
         if psp_cols and not psp_cols & set(saved):
             defaults = {c[1] for c in registry if c[4] and c[1] in psp_cols}
             visible = [c[1] for c in registry if c[1] in set(visible) | defaults]
+        # Same for the hotspot p-value/FDR columns, added after column choices
+        # could be saved: show their defaults until one of them has been chosen
+        hotspot_cols = {c[1] for c in registry if "hotspot" in c[1]}
+        if hotspot_cols and not hotspot_cols & set(saved):
+            defaults = {c[1] for c in registry if c[4] and c[1] in hotspot_cols}
+            visible = [c[1] for c in registry if c[1] in set(visible) | defaults]
         return visible
 
     def _build_results_tab(self, tab) -> None:
@@ -683,10 +689,16 @@ class ResultsTabMixin:
 
         handle = self._results_split_handle(ptm_root, 2)
         bot_head = self._results_section(ptm_root, 3, "mut", "Mutation details")
+        # Its own Columns button, so its columns can be chosen without first
+        # making it the toolbar's active table
+        ctk.CTkButton(
+            bot_head, text="⚙  Columns", width=95, height=24, fg_color=_BTN2, hover_color=_BTN2_HOVER,
+            font=ctk.CTkFont(size=12), command=lambda: self._open_column_picker("mut"),
+        ).grid(row=0, column=3, padx=(10, 0))
         ctk.CTkButton(
             bot_head, text="⬇  Export", width=80, height=24, fg_color=_BTN2, hover_color=_BTN2_HOVER,
             font=ctk.CTkFont(size=12), command=self._export_mut_tv,
-        ).grid(row=0, column=3, padx=(10, 0))
+        ).grid(row=0, column=4, padx=(6, 0))
         bot_frame = ctk.CTkFrame(ptm_root)
         bot_frame.grid(row=4, column=0, sticky="nsew")
         bot_frame.grid_rowconfigure(0, weight=1)
@@ -714,7 +726,12 @@ class ResultsTabMixin:
         self._bind_treeview_zoom_override(self._anchor_tv)
 
         handle = self._results_split_handle(cluster_root, 2)
-        self._results_section(cluster_root, 3, "nearby", "Nearby mutations")
+        nearby_head = self._results_section(cluster_root, 3, "nearby", "Nearby mutations")
+        # Its own Columns button, like Mutation Details
+        ctk.CTkButton(
+            nearby_head, text="⚙  Columns", width=95, height=24, fg_color=_BTN2, hover_color=_BTN2_HOVER,
+            font=ctk.CTkFont(size=12), command=lambda: self._open_column_picker("nearby"),
+        ).grid(row=0, column=3, padx=(10, 0))
         nearby_frame = ctk.CTkFrame(cluster_root)
         nearby_frame.grid(row=4, column=0, sticky="nsew")
         nearby_frame.grid_rowconfigure(0, weight=1)
@@ -1240,6 +1257,8 @@ class ResultsTabMixin:
                 **self._split_position_values(row),
                 "cosmic": row.get("total_cosmic_missense_patients", ""),
                 "atptm": row.get("mutation_at_ptm_site", ""),
+                "hotspot_p": row.get("ptm_hotspot_pvalue", ""),
+                "hotspot_fdr": row.get("ptm_hotspot_fdr", ""),
                 "confirmed_disrupt": row.get("confirmed_disrupting_mutations", ""),
                 "diseases": row.get("ptm_diseases", ""),
                 "pred14": row.get("1433pred_binding_site", ""),
@@ -1295,6 +1314,8 @@ class ResultsTabMixin:
                 "anchor": row.get("anchor_mutation", ""),
                 "anchor_cosmic": row.get("cosmic_anchor_mutation", ""),
                 "anchor_plddt": row.get("anchor_plddt", ""),
+                "hotspot_p": row.get("anchor_hotspot_pvalue", ""),
+                "hotspot_fdr": row.get("anchor_hotspot_fdr", ""),
                 **self._split_position_values(row),
                 "ppc": row.get("anchor_polyphen_class", ""),
                 "pps": row.get("anchor_polyphen_score", ""),
@@ -1520,6 +1541,8 @@ class ResultsTabMixin:
                     "pts": "",
                     "ppc": _PP_LABEL.get(m.group(2) or "", ""),
                     "pps": m.group(3) or "",
+                    "anchor_hotspot_p": row.get("anchor_hotspot_pvalue", ""),
+                    "anchor_hotspot_fdr": row.get("anchor_hotspot_fdr", ""),
                 }
                 values = [i] + [per_row.get(c, "") for c in _NEARBY_TV_SRC_IDS]
                 rows.append((str(i), values, "odd" if i % 2 else "even"))

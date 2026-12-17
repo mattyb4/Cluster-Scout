@@ -17,6 +17,7 @@ dependencies = [
     "tqdm>=4.67.3",
     "Markdown>=3.4",
     "tkinterweb>=4.25.3",
+    "scipy>=1.17.1",
 ]
 
 [dependency-groups]

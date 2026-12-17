@@ -134,7 +134,7 @@ class TestStepOneIntegration:
     def test_clinvar_hotspots_use_the_min_samples_threshold(self, filter_module, summary, tmp_path, monkeypatch):
         monkeypatch.setattr(filter_module, "CACHE_DIR", tmp_path / "cache")
         monkeypatch.setattr(filter_module, "HOTSPOT_MIN_AFFECTED_CASES", 3)
-        hotspots, transcripts, totals = filter_module._load_and_filter_clinvar(summary, ("P", "LP"))
+        hotspots, transcripts, totals, _counts = filter_module._load_and_filter_clinvar(summary, ("P", "LP"))
         assert sorted(hotspots["mutation_with_count"]) == ["R175H (8)", "R248Q (3)"], \
             "mutations with fewer than 3 submitters are not hotspots"
         assert transcripts == {} and totals["TP53"] == 11

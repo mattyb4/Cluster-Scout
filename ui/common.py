@@ -505,6 +505,8 @@ _PTM_TV_COLS = [
     ("Patients",             "pts",               65, True,  True),
     ("Total gene pts",       "cosmic",            95, True,  True),
     ("At PTM",               "atptm",             52, False, True),
+    ("Hotspot p",            "hotspot_p",         72, True,  False),
+    ("Hotspot FDR",          "hotspot_fdr",       85, True,  True),
     ("Confirmed disrupted", "confirmed_disrupt",150, False, False),
     ("PTM diseases",         "diseases",         140, False, False),
     ("LTP",                  "psp_ltp",           50, True,  True),
@@ -540,6 +542,10 @@ _MUT_TV_COLS = [
     ("Mut pLDDT",            "mpld",              75, True,  True),
     ("PAE",                  "pae",               48, True,  True),
     ("Patients",             "pts",               62, True,  True),
+    ("Mut hotspot p",        "mut_hotspot_p",     95, True,  False),
+    ("Mut hotspot FDR",      "mut_hotspot_fdr",  110, True,  True),
+    ("PTM hotspot p",        "ptm_hotspot_p",     95, True,  False),
+    ("PTM hotspot FDR",      "ptm_hotspot_fdr",  110, True,  False),
     ("Confirmed disrupting", "confirmed_disrupt",150, False, False),
     ("Mut AIUPred gen.",     "mut_aiupred_gen",   120, True,  False),
     ("Mut AIUPred bind.",    "mut_aiupred_bind",  120, True,  False),
@@ -581,6 +587,19 @@ _PTM_COL_HELP: dict[str, str] = {
     "atptm": "Whether any nearby mutation occurs exactly at the modified "
              "residue itself, not just nearby - the most direct possible "
              "disruption.",
+    "hotspot_p": "Permutation-test p-value: is this PTM site in a mutation "
+                 "hotspot? Every missense mutation's patient count in the "
+                 "protein is shuffled across the structure 9,999 times; this is "
+                 "the fraction of shuffles that put at least as many patients "
+                 "within 10 Å of the PTM site as the real data. Accounts for how "
+                 "mutated the protein is and how packed the site is. Smallest "
+                 "possible value 0.0001. Blank if the protein has fewer than 2 "
+                 "mutation hits. Prefer Hotspot FDR for filtering.",
+    "hotspot_fdr": "Benjamini-Hochberg FDR of the Hotspot p-value, corrected "
+                   "across every residue of this protein (not across proteins). "
+                   "Below 0.05 = the PTM site sits in a significant 3D mutation "
+                   "hotspot. Says the region is mutation-dense, not that the "
+                   "mutations disrupt the PTM.",
     "confirmed_disrupt": "Nearby mutations experimentally confirmed, in "
                           "PTMD's literature, to disrupt this specific PTM site.",
     "diseases": "Cancer-related diseases associated with this PTM site in "
@@ -679,6 +698,18 @@ _MUT_COL_HELP: dict[str, str] = {
            "residues have good pLDDT.",
     "pts": "Number of distinct COSMIC patient samples carrying this "
            "specific mutation.",
+    "mut_hotspot_p": "Permutation-test p-value for this mutation's own residue: "
+                     "is it in a mutation hotspot? Same test as the PTM Sites "
+                     "table's Hotspot p, read at the mutated residue instead of "
+                     "the PTM site.",
+    "mut_hotspot_fdr": "Benjamini-Hochberg FDR of Mut hotspot p, corrected across "
+                       "every residue of this protein. Below 0.05 = this mutation "
+                       "sits in a significant 3D mutation hotspot.",
+    "ptm_hotspot_p": "The PTM site's Hotspot p (same on every row for this PTM "
+                     "site) - repeated here so rows can be compared or filtered "
+                     "on both.",
+    "ptm_hotspot_fdr": "The PTM site's Hotspot FDR (same on every row for this "
+                       "PTM site).",
     "confirmed_disrupt": "Yes/no: is this specific mutation experimentally "
                           "confirmed, in PTMD's literature, to disrupt this "
                           "PTM site?",
@@ -715,6 +746,10 @@ _MUT_LONG_SRC_MAP = {
     "mut_aiupred_bind": "mut_aiupred_binding",
     "ptm_plddt": "ptm_plddt",
     "mut_domain": "mutation_domain",
+    "mut_hotspot_p": "mutation_hotspot_pvalue",
+    "mut_hotspot_fdr": "mutation_hotspot_fdr",
+    "ptm_hotspot_p": "ptm_hotspot_pvalue",
+    "ptm_hotspot_fdr": "ptm_hotspot_fdr",
 }
 
 # Mutation-Clustering mode's equivalent of _PTM_TV_COLS/_MUT_TV_COLS. No
@@ -731,6 +766,8 @@ _ANCHOR_TV_COLS = [
     ("PP Class",         "ppc",        115,  False, True),
     ("PP Score",         "pps",         62,  True,  False),
     ("Anchor pLDDT",     "anchor_plddt", 90, True,  True),
+    ("Hotspot p",        "hotspot_p",   72,  True,  False),
+    ("Hotspot FDR",      "hotspot_fdr", 85,  True,  True),
     ("≤5 pos",           "near",        52,  True,  True),
     (">5 pos",           "far",         52,  True,  True),
     ("≤5 pos patients",  "near_pts",   100,  True,  False),
@@ -759,6 +796,10 @@ _NEARBY_TV_COLS = [
     ("PAE",                  "pae",  48, True,  True),
     ("Mut pLDDT",            "mpld", 75, True,  True),
     ("Patients",             "pts",  62, True,  True),
+    ("Mut hotspot p",        "mut_hotspot_p",      95, True,  False),
+    ("Mut hotspot FDR",      "mut_hotspot_fdr",   110, True,  True),
+    ("Anchor hotspot p",     "anchor_hotspot_p",  110, True,  False),
+    ("Anchor hotspot FDR",   "anchor_hotspot_fdr", 125, True, False),
     ("Mut AIUPred gen.",     "mut_aiupred_gen",   120, True,  False),
     ("Mut AIUPred bind.",    "mut_aiupred_bind",  120, True,  False),
     ("Mutation domain",      "mut_domain",       180, False, False),
@@ -777,6 +818,17 @@ _ANCHOR_COL_HELP: dict[str, str] = {
                      "pipeline moved the mutation to its canonical position.",
     "anchor_plddt": "AlphaFold's per-residue confidence (pLDDT, 0-100) at "
                     "the anchor mutation's position.",
+    "hotspot_p": "Permutation-test p-value: is the anchor mutation's residue "
+                 "in a mutation hotspot? Every missense mutation's patient "
+                 "count in the protein is shuffled across the structure 9,999 "
+                 "times; this is the fraction of shuffles that put at least as "
+                 "many patients within 10 Å of the residue as the real data. "
+                 "Smallest possible value 0.0001. Prefer Hotspot FDR for "
+                 "filtering.",
+    "hotspot_fdr": "Benjamini-Hochberg FDR of the Hotspot p-value, corrected "
+                   "across every residue of this protein (not across proteins). "
+                   "Below 0.05 = the anchor mutation sits in a significant 3D "
+                   "mutation hotspot.",
     "near": "Number of other recurrent mutations within the distance cutoff "
             "of this anchor that are also within 5 residues of it in the "
             "linear sequence.",
@@ -847,6 +899,17 @@ _NEARBY_COL_HELP: dict[str, str] = {
             "mutation's position.",
     "pts": "Number of distinct COSMIC patient samples carrying this "
            "specific mutation.",
+    "mut_hotspot_p": "Permutation-test p-value for this mutation's own residue: "
+                     "is it in a mutation hotspot? Same test as the Anchor "
+                     "table's Hotspot p, read at this mutation's residue.",
+    "mut_hotspot_fdr": "Benjamini-Hochberg FDR of Mut hotspot p, corrected across "
+                       "every residue of this protein. Below 0.05 = this mutation "
+                       "sits in a significant 3D mutation hotspot.",
+    "anchor_hotspot_p": "The anchor mutation's Hotspot p (same on every row for "
+                        "this anchor) - repeated here so rows can be compared or "
+                        "filtered on both.",
+    "anchor_hotspot_fdr": "The anchor mutation's Hotspot FDR (same on every row "
+                          "for this anchor).",
     "mut_aiupred_gen": "AIUPred intrinsic disorder score (0-1) at this "
                        "mutation's residue.",
     "mut_aiupred_bind": "AIUPred binding-region disorder score (0-1) at "
@@ -871,6 +934,10 @@ _CLUSTER_LONG_SRC_MAP = {
     "pae": "pair_pae",
     "mpld": "mutation_plddt",
     "pts": "patient_count",
+    "mut_hotspot_p": "mutation_hotspot_pvalue",
+    "mut_hotspot_fdr": "mutation_hotspot_fdr",
+    "anchor_hotspot_p": "anchor_hotspot_pvalue",
+    "anchor_hotspot_fdr": "anchor_hotspot_fdr",
     "mut_aiupred_gen": "mut_aiupred_general",
     "mut_aiupred_bind": "mut_aiupred_binding",
     "mut_domain": "mutation_domain",

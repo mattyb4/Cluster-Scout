@@ -63,7 +63,7 @@ The numbers ARE the data flow — each step reads what the previous step wrote:
 |---|---|---|---|
 | `1_filter.py` | Merge + filter COSMIC (or ClinVar, via `clinvar_input.py`) and PTMD/PSP; map genes→UniProt | `data/input/` files | `data/steps/*_hotspots_by_protein.tsv` |
 | `2_download_structures.py` | Fetch AlphaFold CIF + PAE per protein | step-1 TSV | `cif_models/{uniprot}/` |
-| `3_find_nearby_mutations.py` | Compute 3D distances PTM↔mutation | step-1 TSV + CIFs | `Output/*_db.tsv` |
+| `3_find_nearby_mutations.py` | Compute 3D distances PTM↔mutation (or mutation↔mutation); per-residue hotspot p/FDR (`hotspot_significance.py`, from step 1's `missense_position_counts`) | step-1 TSV + CIFs | `Output/*_db.tsv` |
 | `4_annotate.py` | Add 14-3-3, PolyPhen, kinase, AIUPred, InterPro | step-3 output | annotated `Output/*_db.tsv` |
 
 Step 4 runs in both modes; in `mutation-clustering` it skips the PTM-specific 14-3-3 and kinase annotations (see §3.3).
@@ -140,6 +140,11 @@ Not part of the numbered pipeline; each is an independent tool that reuses
   (per-residue positional variance + pLDDT).
 - `prototype_hotspot_significance.py` — permutation-test prototype for spatial
   clustering significance.
+- `hotspot_significance.py` — per-residue hotspot permutation test (port of
+  Dr. Piccolo's R analysis), used by `export_ca_coordinates.py`'s significance
+  heatmap. Takes in-memory CA tables + per-position counts, so it can also be
+  called from the pipeline. `r_compat.py` holds the R-behaviour helpers it
+  needs (R's RNG and `sample()`, `p.adjust` BH, `harmonicmeanp::p.hmp`).
 
 ---
 

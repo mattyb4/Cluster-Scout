@@ -38,6 +38,25 @@ Source file: ClinVar's `variant_summary.txt` (one row per variant per genome ass
 
 ClinVar submitter counts are not independent patients: several submitters can report the same patient, and ClinVar's clinical focus means well-studied genes have more submissions. Counts therefore compare variants within a ClinVar run, not against COSMIC sample counts.
 
+## Per-residue hotspot significance (permutation test)
+
+Implemented in `scripts/hotspot_significance.py`. Used in two places: the Structure Heatmaps tab's hotspot significance heatmap, and the pipeline's Results-table columns (Hotspot p/FDR for each PTM site in PTM Proximity mode or each anchor mutation in Mutation Clustering mode, and Mut hotspot p/FDR for each nearby mutation). It is a Python port of the analysis Dr. Piccolo wrote in R (`Cluster_Mutations.R`, `Aggregate_Results.R`). The port can draw R's exact shuffles. With them, it reproduced his output for all 16 proteins he analysed: identical per-structure p-values and FDRs, and combined p-values within 1e-14 relative. The app uses numpy's generator instead (step 2), which is about 20 times faster.
+
+1. **Weights.** Each residue's weight is its mutation count: COSMIC patient samples, or ClinVar submitters. Residues with no mutation weigh 0. A residue's observed score is the summed weight of every residue whose Cα lies within 10 Å of its own, itself included.
+2. **Null distribution.** The weights are permuted across all residues of the structure 9,999 times. Each permutation keeps the same set of counts and changes only which residue carries which. Every residue's score is recomputed for each permutation. The shuffles come from numpy's PCG64 generator with a fixed seed (1), re-seeded for each structure, so a run is reproducible. Because R draws different shuffles, p-values differ from R's by Monte-Carlo error only. The standard error is √(p(1−p)/9,999), about ±0.002 at p = 0.05.
+3. **Local p-value.** p = (number of permutations scoring at least the observed score + 1) / 10,000. The smallest possible p is 0.0001.
+4. **FDR.** p-values are adjusted with Benjamini-Hochberg across all residues of the structure. A residue is a hotspot when FDR < 0.05. The correction is within one protein, not across proteins.
+5. **Overall clustering.** As a protein-level check, each patient is treated as a marker at its residue. The mean pairwise Cα distance between markers is compared with the same mean in each permutation. p = (permutations at least as clustered + 1) / 10,000.
+6. **Several structures.** With several predictions of one protein (for example AlphaFold Server seeds), steps 1–4 run on each structure separately. Each residue's p-values are then combined with the asymptotically exact harmonic mean p-value (Wilson 2019, `harmonicmeanp::p.hmp` with equal weights, L = number of structures). The combined values are BH-adjusted across residues. Its Landau-distribution tail is computed by numerical integration, because no Python package implements it.
+7. A structure with fewer than two mutation hits is not tested. In the Heatmaps tab, proteins split across several AlphaFold DB fragments are skipped, because their fragments' coordinates are not in one frame.
+
+**In the pipeline.**
+- **Which mutations count.** Every missense mutation counts, not just the recurrent hotspots (3+ patients) the proximity tables list. Step 1 records each protein's patients per position as `missense_position_counts`, covering every missense mutation in COSMIC (or every included ClinVar variant).
+- **Numbering.** Those mutations are placed on the canonical sequence with the numbering isoform already chosen from that protein's hotspots (see the next section). A mutation with no canonical position is left out. So is the whole protein when no isoform's numbering explains its hotspots.
+- **Structure and filters.** Step 3 runs the test once per protein on the canonical AlphaFold DB model it already measures distances on (the first fragment, for multi-fragment proteins). It always uses all residues and a 10 Å radius, whatever Step 3's own `--cutoff`, `--min-plddt` or `--max-pae` settings are.
+- **What's reported.** The PTM site's p-value and FDR go on its PTM Sites row. The mutated residue's own values go on each Mutation Details row.
+- **Step 4.** Its PolyPhen filter removes rows but doesn't change any p-value, because the test ran before filtering.
+
 ## Mapping COSMIC mutations onto the canonical protein sequence
 
 Implemented in `scripts/cosmic_numbering.py`. It runs in pipeline step 1 (`scripts/1_filter.py`, `apply_canonical_numbering`) for every pipeline mode and PTM source.

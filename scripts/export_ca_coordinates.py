@@ -39,8 +39,14 @@ scripts (skipped, with a warning, for multi-fragment proteins):
                        produced when mark_ptm_sites/mark_mutations are on
                        and neither heatmap is
 
+  hotspot_significance.tsv / .defattr / _view.cxc
+                     — per-residue hotspot p-value and FDR from a permutation
+                       test (hotspot_significance.py; Dr. Piccolo's method),
+                       and a heatmap colored by that FDR; with extra seeded
+                       structures, also hotspot_significance_by_structure.tsv
+
 Each heatmap is independently opt-in (mutation_heatmap/residue_heatmap/
-plddt_heatmap); open any .cxc file directly in ChimeraX to see that heatmap with
+plddt_heatmap/significance_heatmap); open any .cxc file directly in ChimeraX to see that heatmap with
 no manual steps.
 
 mark_ptm_sites additionally marks each known PTM site with a small sphere
@@ -63,6 +69,8 @@ Usage:
     uv run scripts/export_ca_coordinates.py P04637 --cosmic path/to/COSMIC.tsv
     uv run scripts/export_ca_coordinates.py P04637 --plddt-heatmap --no-mutation-heatmap
     uv run scripts/export_ca_coordinates.py P04637 --mark-ptm-sites --mark-mutations
+    uv run scripts/export_ca_coordinates.py PTEN --significance-heatmap --no-mutation-heatmap
+    uv run scripts/export_ca_coordinates.py --custom-cif s1.cif --extra-seed-cif s2.cif s3.cif --significance-heatmap
     uv run scripts/export_ca_coordinates.py P04637 --mutation-source clinvar --mark-ptm-sites --ptm-source psp
 
 Mutation counts come from COSMIC (patients, the default) or ClinVar (submitters)
@@ -74,6 +82,7 @@ another's files in the protein's folder.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -88,6 +97,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clinvar_input import DEFAULT_CLINVAR_CLASSES, load_clinvar_counts  # noqa: E402
+from hotspot_significance import FDR_THRESHOLD, run_significance  # noqa: E402
 from pipeline_utils import (  # noqa: E402
     AA3TO1,
     CLINVAR_INPUT_DIR,
@@ -153,6 +163,11 @@ class ExportResult:
     plain_chimerax_script_out: Path | None = None
     residue_defattr_out: Path | None = None
     residue_chimerax_script_out: Path | None = None
+    significance_df: pd.DataFrame | None = None
+    significance_out: Path | None = None
+    significance_by_structure_out: Path | None = None
+    significance_defattr_out: Path | None = None
+    significance_chimerax_script_out: Path | None = None
 
 
 def _download_cif(uid: str, log_cb: Callable[[str], None] = print) -> list[Path]:
@@ -427,6 +442,8 @@ def _load_cosmic_mutations(
     df = df[df["MUTATION_SOMATIC_STATUS"].isin(COSMIC_SOMATIC_STATUSES)].copy()
     df["aa_change"] = df["MUTATION_AA"].str.replace(r"^p\.", "", regex=True)
     df = df[df["aa_change"].str.match(r"^[A-Z]\d+[A-Z]$", na=False)].copy()
+    # Synonymous changes (e.g. P100P) aren't missense -- excluded, as Step 1 does
+    df = df[df["aa_change"].str[0] != df["aa_change"].str[-1]].copy()
 
     agg = (
         df.groupby("aa_change")["COSMIC_SAMPLE_ID"]
@@ -821,6 +838,77 @@ def write_plain_chimerax_script(cif_path: Path, out_path: Path, extra_lines: lis
     return out_path
 
 
+# Hotspot-significance heatmap: residues are colored by -log10(FDR) -- or, with
+# significance_metric="pvalue", -log10(raw p-value) -- on a fixed scale, so the
+# colors mean the same thing on every protein. Everything not significant
+# (>= 0.05) is white; significant residues run from light red at 0.05 to dark
+# red at 0.0001 -- the smallest p-value 9,999 shuffles can give.
+SIGNIFICANCE_METRICS = ("fdr", "pvalue")
+SIGNIFICANCE_ATTR = "hotspot_neg_log10_fdr"
+_SIG_METRIC_INFO = {  # metric -> (summary column, defattr attribute, file suffix, key title)
+    "fdr": ("hotspot_fdr", SIGNIFICANCE_ATTR, "", "Hotspot FDR"),
+    "pvalue": ("hotspot_pvalue", "hotspot_neg_log10_pvalue", "_pvalue", "Hotspot p-value"),
+}
+_SIG_THRESHOLD = -math.log10(FDR_THRESHOLD)  # 1.301
+_SIG_STOPS = (  # (-log10 FDR, color, key label)
+    (_SIG_THRESHOLD, "#FCBBA1", "0.05"),
+    (-math.log10(0.002), "#EF3B2C", "0.002"),
+    (4.0, "#99000D", "0.0001"),
+)
+
+
+def _seed_labels(cif_paths: list[Path]) -> list:
+    """A label per structure for the significance tables: the number in a
+    "seed<N>" part of the file name (AlphaFold Server's naming), else 1..N in
+    the order given."""
+    found = [re.search(r"seed[_-]?(\d+)", p.name, re.IGNORECASE) for p in cif_paths]
+    labels = [int(m.group(1)) for m in found if m]
+    if len(labels) == len(cif_paths) and len(set(labels)) == len(labels):
+        return labels
+    return list(range(1, len(cif_paths) + 1))
+
+
+def _load_seed_structure(cif_path: Path, positions: list[int]) -> pd.DataFrame:
+    """CA table for an extra structure of the same protein, checked to cover
+    exactly the residue *positions* of the main structure."""
+    if not cif_path.exists():
+        raise ValueError(f"CIF file not found: {cif_path}")
+    df = (
+        pd.DataFrame(_load_ca_from_cif(cif_path), columns=["residue", "position", "x", "y", "z", "plddt"])
+        .drop_duplicates(subset=["position"], keep="first")
+        .sort_values("position")
+        .reset_index(drop=True)
+    )
+    if df["position"].tolist() != list(positions):
+        raise ValueError(
+            f"{cif_path.name} doesn't have the same residues as the main structure "
+            f"({len(df)} vs {len(positions)} CA atoms) -- every structure must be the same protein."
+        )
+    return df
+
+
+def build_significance_key_lines(metric: str = "fdr") -> list[str]:
+    """On-screen color key for the significance heatmap, labeled in FDR or p-value."""
+    stops = " ".join(f"{color}:{label}" for _v, color, label in _SIG_STOPS)
+    title = _SIG_METRIC_INFO[metric][3]
+    return [
+        f"key #FFFFFF:n.s. {stops}",
+        f'2dlabels text "{title} (permutation test, 10 Å)" xpos 0.7 ypos 0.135 size 14',
+    ]
+
+
+def significance_palette() -> str:
+    """ChimeraX value,color palette for -log10(FDR): white up to the 0.05
+    threshold, then a red ramp. Values past either end take the end color."""
+    stops = [f"0,#FFFFFF:{_SIG_THRESHOLD:.4f},#FFFFFF"]
+    first = True
+    for value, color, _label in _SIG_STOPS:
+        # nudge the first red stop just past the threshold, so the step is sharp
+        stops.append(f"{value + 0.0001 if first else value:.4f},{color}")
+        first = False
+    return ":".join(stops)
+
+
 def _resolve_mutation_file(mutation_source: str, cosmic_file: Path | None, clinvar_file: Path | None) -> Path:
     """The input file for *mutation_source*: the caller's path if given, else the
     one in its data/input folder."""
@@ -858,6 +946,9 @@ def run_export(
     mutation_source: str = DEFAULT_MUTATION_SOURCE,
     clinvar_file: Path | None = None,
     clinvar_classes=DEFAULT_CLINVAR_CLASSES,
+    significance_heatmap: bool = False,
+    significance_metric: str = "fdr",
+    extra_seed_cif_paths: list[Path] | tuple = (),
     log_cb: Callable[[str], None] = print,
 ) -> ExportResult:
     """Export CA coordinates (all residues + mutation positions) for a protein.
@@ -935,6 +1026,20 @@ def run_export(
     -- any ChimeraX-valid color spec (name or "#RRGGBB" hex) works for all
     eight.
 
+    *significance_heatmap*, if True, runs the per-residue hotspot permutation
+    test (hotspot_significance.py, a port of Dr. Piccolo's R analysis: 9,999
+    shuffles of the patient counts, BH FDR) and writes
+    hotspot_significance.tsv plus a ChimeraX heatmap colored by -log10(FDR)
+    (hotspot_significance.defattr / hotspot_significance_view.cxc).
+    *significance_metric* "pvalue" colors it by the raw p-value instead
+    (hotspot_significance_pvalue.defattr / hotspot_significance_pvalue_view.cxc).
+    *extra_seed_cif_paths* are more structures of the same protein (e.g. other
+    AlphaFold Server seeds): each is tested too, and every residue's p-values
+    are combined across all structures with the harmonic mean p-value, as
+    Dr. Piccolo's Aggregate_Results.R does (per-structure values go to
+    hotspot_significance_by_structure.tsv). The heatmap is drawn on the main
+    structure. Only the significance test uses the extra structures.
+
     Raises ValueError if neither uniprot nor gene is given, if a gene-only
     lookup can't be resolved to a UniProt accession, or if no AlphaFold
     structure, no CA atoms, or no gene symbol could be resolved. Raises
@@ -976,6 +1081,11 @@ def run_export(
     if mutation_source not in MUTATION_SOURCES:
         raise ValueError(
             f"Unknown mutation source '{mutation_source}' (expected one of {', '.join(MUTATION_SOURCES)})"
+        )
+    if significance_metric not in SIGNIFICANCE_METRICS:
+        raise ValueError(
+            f"Unknown significance metric '{significance_metric}' "
+            f"(expected one of {', '.join(SIGNIFICANCE_METRICS)})"
         )
     is_clinvar = mutation_source == "clinvar"
     mut_label = MUTATION_SOURCE_LABELS[mutation_source]
@@ -1096,12 +1206,15 @@ def run_export(
     mutation_defattr_out = mutation_chimerax_script_out = None
     residue_defattr_out = residue_chimerax_script_out = None
     plddt_chimerax_script_out = plain_chimerax_script_out = None
-    if not (mutation_heatmap or residue_heatmap or plddt_heatmap or mark_ptm_sites or mark_mutations):
+    significance_df = significance_out = significance_by_structure_out = None
+    significance_defattr_out = significance_chimerax_script_out = None
+    any_heatmap = mutation_heatmap or residue_heatmap or plddt_heatmap or significance_heatmap
+    if not (any_heatmap or mark_ptm_sites or mark_mutations):
         log_cb("  No heatmaps or markers selected, skipping ChimeraX files.")
     elif len(cif_files) > 1:
         log_cb(
-            f"  Skipping ChimeraX files: {uid} spans {len(cif_files)} AlphaFold "
-            f"fragments, and only fragment 1's residues were exported above."
+            f"  Skipping ChimeraX files{' and the hotspot significance test' if significance_heatmap else ''}: "
+            f"{uid} spans {len(cif_files)} AlphaFold fragments, and only fragment 1's residues were exported above."
         )
     else:
         cif_path = cif_files[0].resolve()
@@ -1209,6 +1322,59 @@ def run_export(
             log_cb(f"  {label.capitalize()} attribute file : {defattr_out}")
             log_cb(f"  {label.capitalize()} script (open this in ChimeraX) : {script_out}")
 
+        if significance_heatmap:
+            seed_cifs = [cif_path] + [Path(p) for p in extra_seed_cif_paths]
+            structures = [all_ca_df] + [
+                _load_seed_structure(p, all_ca_df["position"].tolist()) for p in seed_cifs[1:]
+            ]
+            seeds = _seed_labels(seed_cifs)
+            log_cb(f"  Hotspot significance: {len(structures)} structure(s), 9,999 shuffles each ...")
+            summary, per_structure = run_significance(structures, pos_patients, seeds=seeds, log_cb=log_cb)
+
+            significance_df = all_ca_df.merge(summary.drop(columns=["residue"]), on="position", how="left")
+            significance_df.insert(
+                significance_df.columns.get_loc("plddt") + 1, "mutations",
+                significance_df["position"].map(lambda p: "; ".join(sorted(pos_mutations.get(int(p), ())))),
+            )
+            significance_df.insert(
+                significance_df.columns.get_loc("mutations") + 1, "total_patients",
+                significance_df["position"].map(pos_patients).fillna(0).astype(int),
+            )
+            significance_out = output_dir / f"{mprefix}hotspot_significance.tsv"
+            significance_df.to_csv(significance_out, sep="\t", index=False)
+            log_cb(f"  Hotspot significance table : {significance_out}")
+
+            if len(per_structure) > 1:
+                long = []
+                for seed, ca, res in zip(seeds, structures, per_structure):
+                    part = ca[["residue", "position", "x", "y", "z", "plddt"]].copy()
+                    part.insert(0, "seed", seed)
+                    for col in ("mutation_weight", "neighborhood_size", "hotspot_pvalue", "fdr", "is_hotspot"):
+                        part[col] = res.table[col].to_numpy()
+                    long.append(part)
+                significance_by_structure_out = output_dir / f"{mprefix}hotspot_significance_by_structure.tsv"
+                pd.concat(long, ignore_index=True).to_csv(significance_by_structure_out, sep="\t", index=False)
+                log_cb(f"  Per-structure significance table : {significance_by_structure_out}")
+
+            sig_col, sig_attr, sig_suffix, _title = _SIG_METRIC_INFO[significance_metric]
+            values = significance_df[sig_col]
+            if values.notna().any():
+                sig_df = significance_df.loc[values.notna(), ["position"]].copy()
+                # + 0.0 turns the -0.0 of a value of 1 into a plain 0
+                sig_df[sig_attr] = (-np.log10(values[values.notna()].clip(lower=1e-300))).round(4) + 0.0
+                significance_defattr_out = output_dir / f"{mprefix}hotspot_significance{sig_suffix}.defattr"
+                significance_chimerax_script_out = output_dir / f"{prefix}hotspot_significance{sig_suffix}_view.cxc"
+                write_defattr_file(sig_df, significance_defattr_out, attr_name=sig_attr)
+                write_chimerax_script(
+                    cif_path, significance_defattr_out.resolve(), significance_chimerax_script_out,
+                    attr_name=sig_attr, palette=significance_palette(),
+                    extra_lines=marker_lines + build_significance_key_lines(significance_metric),
+                )
+                log_cb(f"  Significance heatmap attribute file : {significance_defattr_out}")
+                log_cb(f"  Significance heatmap script (open this in ChimeraX) : {significance_chimerax_script_out}")
+            else:
+                log_cb("  No significance heatmap written: the test was skipped for every structure.")
+
         if plddt_heatmap:
             plddt_chimerax_script_out = output_dir / f"{prefix}plddt_view.cxc"
             plddt_palette = ":".join(plddt_colors) if plddt_customized else _PLDDT_KEY_PALETTE
@@ -1222,7 +1388,7 @@ def run_export(
             )
             log_cb(f"  pLDDT heatmap script (open this in ChimeraX) : {plddt_chimerax_script_out}")
 
-        if (mark_ptm_sites or mark_mutations) and not (mutation_heatmap or residue_heatmap or plddt_heatmap):
+        if (mark_ptm_sites or mark_mutations) and not any_heatmap:
             plain_chimerax_script_out = output_dir / f"{prefix}markers_view.cxc"
             write_plain_chimerax_script(cif_path, plain_chimerax_script_out, extra_lines=marker_lines)
             log_cb(f"  Marker script (open this in ChimeraX) : {plain_chimerax_script_out}")
@@ -1237,6 +1403,11 @@ def run_export(
         plain_chimerax_script_out=plain_chimerax_script_out,
         residue_defattr_out=residue_defattr_out,
         residue_chimerax_script_out=residue_chimerax_script_out,
+        significance_df=significance_df,
+        significance_out=significance_out,
+        significance_by_structure_out=significance_by_structure_out,
+        significance_defattr_out=significance_defattr_out,
+        significance_chimerax_script_out=significance_chimerax_script_out,
     )
 
 
@@ -1271,6 +1442,8 @@ def run_batch_export(
     mutation_source: str = DEFAULT_MUTATION_SOURCE,
     clinvar_file: Path | None = None,
     clinvar_classes=DEFAULT_CLINVAR_CLASSES,
+    significance_heatmap: bool = False,
+    significance_metric: str = "fdr",
     progress_cb: Callable[[int, int, str], None] | None = None,
     log_cb: Callable[[str], None] = print,
 ) -> list[BatchExportItem]:
@@ -1315,7 +1488,8 @@ def run_batch_export(
             ptm_source=ptm_source, mutation_source=mutation_source,
             clinvar_file=clinvar_file, clinvar_classes=clinvar_classes,
             mutation_heatmap=mutation_heatmap, residue_heatmap=residue_heatmap,
-            plddt_heatmap=plddt_heatmap,
+            plddt_heatmap=plddt_heatmap, significance_heatmap=significance_heatmap,
+            significance_metric=significance_metric,
             mark_ptm_sites=mark_ptm_sites, mark_mutations=mark_mutations,
             log_scale=log_scale, dim_low_confidence=dim_low_confidence,
             mutation_low_color=mutation_low_color, mutation_mid_color=mutation_mid_color,
@@ -1416,6 +1590,23 @@ def main() -> None:
              "AlphaFold palette.",
     )
     parser.add_argument(
+        "--significance-heatmap", action="store_true",
+        help="Run the per-residue hotspot permutation test (9,999 shuffles, BH FDR) "
+             "and write hotspot_significance.tsv plus a ChimeraX heatmap colored by "
+             "its FDR (or p-value, with --significance-metric pvalue).",
+    )
+    parser.add_argument(
+        "--significance-metric", choices=SIGNIFICANCE_METRICS, default="fdr",
+        help="What the significance heatmap colors by: 'fdr' (default, corrected for "
+             "testing every residue) or 'pvalue' (raw, uncorrected).",
+    )
+    parser.add_argument(
+        "--extra-seed-cif", nargs="+", default=[],
+        help="With --custom-cif and --significance-heatmap: more structures of the "
+             "same protein (e.g. other AlphaFold Server seeds). Each is tested and "
+             "the p-values are combined across all structures.",
+    )
+    parser.add_argument(
         "--log-scale", action="store_true",
         help="Color the mutation and residue heatmaps by log1p of their patient "
              "count instead of the raw count -- helps when patient counts are "
@@ -1498,9 +1689,12 @@ def main() -> None:
         kwargs = dict(
             cosmic_file=Path(args.cosmic) if args.cosmic else None,
             custom_cif_path=Path(args.custom_cif),
+            extra_seed_cif_paths=[Path(p) for p in args.extra_seed_cif],
             mutation_heatmap=args.mutation_heatmap,
             residue_heatmap=args.residue_heatmap,
             plddt_heatmap=args.plddt_heatmap,
+            significance_heatmap=args.significance_heatmap,
+            significance_metric=args.significance_metric,
             mark_ptm_sites=args.mark_ptm_sites,
             mark_mutations=args.mark_mutations,
             log_scale=args.log_scale,
@@ -1531,6 +1725,8 @@ def main() -> None:
 
     if not tokens:
         sys.exit("Error: Provide at least one gene symbol or UniProt accession.")
+    if args.extra_seed_cif:
+        sys.exit("Error: --extra-seed-cif needs --custom-cif (the main structure).")
 
     try:
         items = run_batch_export(
@@ -1539,6 +1735,8 @@ def main() -> None:
             mutation_heatmap=args.mutation_heatmap,
             residue_heatmap=args.residue_heatmap,
             plddt_heatmap=args.plddt_heatmap,
+            significance_heatmap=args.significance_heatmap,
+            significance_metric=args.significance_metric,
             mark_ptm_sites=args.mark_ptm_sites,
             mark_mutations=args.mark_mutations,
             log_scale=args.log_scale,

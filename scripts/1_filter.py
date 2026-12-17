@@ -355,8 +355,10 @@ def _load_and_filter_cosmic(cosmic_file):
     """Load and filter the COSMIC Mutant Census, shared by both pipeline modes.
 
     Aggregates the raw (mutation, sample) rows into per-(gene, amino-acid
-    change) affected-case counts. Also returns a gene -> Ensembl transcript
-    mapping (COSMIC's transcript for each gene).
+    change) affected-case counts. Returns (hotspots, gene -> Ensembl transcript
+    (COSMIC's transcript for each gene), gene -> total missense patients, and
+    the per-(gene, aa_change) counts of every missense mutation before the
+    hotspot threshold).
     """
     cols = ["GENE_SYMBOL", "MUTATION_AA", "COSMIC_SAMPLE_ID", "MUTATION_SOMATIC_STATUS", "TRANSCRIPT_ACCESSION"]
     cosmic = pd.read_csv(cosmic_file, sep="\t", usecols=cols, low_memory=False)
@@ -379,7 +381,7 @@ def _load_and_filter_cosmic(cosmic_file):
         .reset_index(name="affected_cases")
         .rename(columns={"GENE_SYMBOL": "gene"})
     )
-    return _hotspots_from_counts(cosmic), gene_to_transcript, gene_to_total_missense_patients
+    return _hotspots_from_counts(cosmic), gene_to_transcript, gene_to_total_missense_patients, cosmic
 
 
 def _hotspots_from_counts(counts):
@@ -398,16 +400,17 @@ def _hotspots_from_counts(counts):
 
 def _load_and_filter_clinvar(clinvar_file, classes):
     """ClinVar counterpart of _load_and_filter_cosmic: the same
-    (hotspots, gene -> transcript, gene -> total) triple, from ClinVar's
+    (hotspots, gene -> transcript, gene -> total, all counts) tuple, from ClinVar's
     variant_summary. ClinVar has no per-gene transcript table, so the
     transcript mapping is empty (nothing downstream reads it)."""
     counts, gene_totals = load_clinvar_counts(clinvar_file, CACHE_DIR, classes)
-    return _hotspots_from_counts(counts), {}, gene_totals
+    return _hotspots_from_counts(counts), {}, gene_totals, counts
 
 
 def _load_mutations(mutation_source, clinvar_classes):
     """Load the chosen source's mutations, shared by both pipeline modes:
-    (hotspots, gene -> transcript, gene -> total missense patients)."""
+    (hotspots, gene -> transcript, gene -> total missense patients, per-(gene,
+    aa_change) counts of every missense mutation)."""
     if mutation_source == "clinvar":
         clinvar_file = resolve_input_file(input_dir(PROJECT_ROOT, CLINVAR_INPUT_DIR), (".txt", ".gz"))
         print(f"ClinVar file: {clinvar_file.name} (classes: {', '.join(clinvar_classes)})")
@@ -415,6 +418,14 @@ def _load_mutations(mutation_source, clinvar_classes):
     cosmic_file = resolve_input_file(input_dir(PROJECT_ROOT, COSMIC_INPUT_DIR), (".tsv",))
     print(f"COSMIC file: {cosmic_file.name}")
     return _load_and_filter_cosmic(cosmic_file)
+
+
+def _missense_by_gene(counts):
+    """gene -> 'V600E (42); ...' over every missense mutation in *counts*
+    (columns gene, aa_change, affected_cases), with no hotspot threshold."""
+    counts = counts[counts["aa_change"].apply(is_simple_substitution)]
+    labels = counts["aa_change"] + " (" + counts["affected_cases"].astype(int).astype(str) + ")"
+    return labels.groupby(counts["gene"]).agg("; ".join).to_dict()
 
 
 ISOFORM_SEQUENCE_CACHE_FILE = "uniprot_isoform_sequences.tsv"
@@ -435,14 +446,24 @@ def apply_canonical_numbering(table, source_label="COSMIC"):
                                 it differently, or no isoform explains the protein's
                                 mutations at all); step 3 tags these
                                 (isoform?)
+
+    If *table* has a missense_on_protein column (every missense mutation,
+    'R248Q (5); ...', not just the hotspots), it is replaced by
+    missense_position_counts ('249:5; ...'): patients per canonical position,
+    placed with the same numbering isoform as that protein's hotspots. Mutations
+    with no canonical position are left out, and so is the whole protein when no
+    isoform's numbering explains its hotspots.
     """
     isoforms = fetch_isoform_sequences(
         table["uniprot_id"].tolist(), CACHE_DIR / ISOFORM_SEQUENCE_CACHE_FILE,
         progress=lambda pct, desc: _emit_progress(1, pct, desc),
     )
     rewritten, isoform_col, labels_col, unmapped_col = [], [], [], []
+    has_missense = "missense_on_protein" in table.columns
+    missense_fields = table["missense_on_protein"] if has_missense else [""] * len(table)
+    position_counts_col = []
     n_moved = n_unmapped = n_ambiguous = n_poor_fit = 0
-    for uniprot, field in zip(table["uniprot_id"], table["mutations_on_protein"]):
+    for uniprot, field, missense_field in zip(table["uniprot_id"], table["mutations_on_protein"], missense_fields):
         entries = []
         for token in str(field).split(";"):
             m = MUTATION_WITH_COUNT_RE.match(token.strip())
@@ -458,8 +479,16 @@ def apply_canonical_numbering(table, source_label="COSMIC"):
         n_unmapped += len(numbering.unmapped)
         n_ambiguous += len(numbering.ambiguous)
         n_poor_fit += numbering.poor_fit
+        if has_missense:
+            position_counts_col.append(
+                "" if numbering.poor_fit else _missense_position_counts(uniprot, isoforms.get(uniprot, {}),
+                                                                        numbering.isoform, missense_field)
+            )
 
     table = table.copy()
+    if has_missense:
+        table["missense_position_counts"] = position_counts_col
+        table = table.drop(columns=["missense_on_protein"])
     table["mutations_on_protein"] = rewritten
     table["cosmic_numbering_isoform"] = isoform_col
     table["cosmic_mutation_labels"] = labels_col
@@ -469,6 +498,28 @@ def apply_canonical_numbering(table, source_label="COSMIC"):
           f"{n_moved} mutations moved to canonical positions, {n_unmapped} couldn't be placed "
           f"({n_ambiguous} of them because equally good alignments disagree, and all of the mutations of {n_poor_fit} proteins no UniProt isoform explains; kept with COSMIC's label, tagged (isoform?) in step 3)")
     return table
+
+
+def _missense_position_counts(uniprot, isoforms, numbering_isoform, field):
+    """'pos:patients; ...' in canonical numbering for every missense mutation in
+    *field* ('R248Q (5); ...'), placed with *numbering_isoform* ('' = canonical).
+    Patients at the same position are summed; unplaceable mutations are dropped."""
+    entries = []
+    for token in str(field or "").split(";"):
+        m = MUTATION_WITH_COUNT_RE.match(token.strip())
+        if m:
+            entries.append((m.group(1), int(m.group(2))))
+    numbering = number_protein(uniprot, isoforms, [label for label, _ in entries],
+                               isoform=numbering_isoform or uniprot)
+    unmapped = set(numbering.unmapped)
+    per_pos: dict[int, int] = {}
+    for label, count in entries:
+        if label in unmapped:
+            continue
+        pm = re.match(r"[A-Z](\d+)[A-Z]$", numbering.labels.get(label, label))
+        if pm:
+            per_pos[int(pm.group(1))] = per_pos.get(int(pm.group(1)), 0) + count
+    return "; ".join(f"{pos}:{n}" for pos, n in sorted(per_pos.items()))
 
 
 def _build_ptmd_ptm_table():
@@ -647,7 +698,7 @@ def _run_ptm_proximity_filter(output_file, ptm_source=DEFAULT_PTM_SOURCE, psp_fi
         source_name = "PTMD"
         ptm_grouped, n_ptm_genes = _build_ptmd_ptm_table()
 
-    cosmic, _gene_to_transcript, gene_to_total_missense_patients = _load_mutations(
+    cosmic, _gene_to_transcript, gene_to_total_missense_patients, all_counts = _load_mutations(
         mutation_source, clinvar_classes)
 
     print(f"Filtering {mut_label} mutations and aggregating by gene...")
@@ -677,6 +728,10 @@ def _run_ptm_proximity_filter(output_file, ptm_source=DEFAULT_PTM_SOURCE, psp_fi
     print(f"Wrote {len(unmatched)} proteins with no matching {mut_label} hotspot mutations to: {unmatched_log}")
 
     merged = merged[merged["mutations_on_protein"].notna()].copy()
+    # Every missense mutation of each gene (not just the hotspots), for step 3's
+    # per-residue hotspot significance test; apply_canonical_numbering turns it
+    # into missense_position_counts
+    merged["missense_on_protein"] = merged["gene"].map(_missense_by_gene(all_counts)).fillna("")
     merged = _canonical_numbering_step(merged, mut_label)
 
     # For comparison against nearby/distant mutation patient counts computed in step 3
@@ -699,7 +754,7 @@ def _run_mutation_clustering_filter(output_file, mutation_source=DEFAULT_MUTATIO
     mutation source mapped to UniProt, regardless of PTMs."""
     mut_label = MUTATION_SOURCE_LABELS[mutation_source]
     print(f"Loading {mut_label} mutations...")
-    cosmic, _gene_to_transcript, gene_to_total_missense_patients = _load_mutations(
+    cosmic, _gene_to_transcript, gene_to_total_missense_patients, all_counts = _load_mutations(
         mutation_source, clinvar_classes)
 
     print("Aggregating hotspot mutations by gene...")
@@ -719,6 +774,10 @@ def _run_mutation_clustering_filter(output_file, mutation_source=DEFAULT_MUTATIO
     result = result[result["UniProt"].notna()].copy()
     result = result.rename(columns={"UniProt": "uniprot_id"})
     result = result[["uniprot_id", "gene", "mutations_on_protein"]]
+    # Every missense mutation of each gene (not just the hotspots), for step 3's
+    # per-residue hotspot significance test; apply_canonical_numbering turns it
+    # into missense_position_counts
+    result["missense_on_protein"] = result["gene"].map(_missense_by_gene(all_counts)).fillna("")
 
     result = _canonical_numbering_step(result, mut_label)
 

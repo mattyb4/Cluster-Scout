@@ -287,6 +287,7 @@ dependencies = [
     { name = "pandas" },
     { name = "psutil" },
     { name = "requests" },
+    { name = "scipy" },
     { name = "tkinterweb" },
     { name = "tqdm" },
 ]
@@ -311,6 +312,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=3.0.1" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "requests", specifier = ">=2.32.5" },
+    { name = "scipy", specifier = ">=1.17.1" },
     { name = "tkinterweb", specifier = ">=4.25.3" },
     { name = "tqdm", specifier = ">=4.67.3" },
 ]
